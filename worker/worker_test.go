@@ -2,6 +2,7 @@ package worker_test
 
 import (
 	"context"
+	"fmt"
 	"queue-processor/task"
 	"queue-processor/worker"
 	"reflect"
@@ -33,13 +34,14 @@ func NewTaskList(n int, wait int) []task.Task {
 	return tasks
 }
 
-func TestNewSuccessfullProcessing(t *testing.T) {
+func TestNewSuccessfull(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name                     string
 		tasks                    []task.Task
 		workersCount             int
+		cancel                   bool
 		wantProcessTaskCallCount int
 		wantResultCbCallCount    int
 	}{
@@ -64,11 +66,24 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 			wantProcessTaskCallCount: 5,
 			wantResultCbCallCount:    5,
 		},
+		{
+			name:                     "canceled",
+			tasks:                    NewTaskList(20, 0),
+			cancel:                   true,
+			workersCount:             3,
+			wantProcessTaskCallCount: 0,
+			wantResultCbCallCount:    0,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if tt.cancel {
+				cancel()
+			}
 
 			var processCbCallCount atomic.Int64
 			var processTaskCount atomic.Int64
@@ -101,7 +116,6 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 						return
 					}
 
-					// fmt.Printf("Начало работы воркера %d, задачи %d\n", workerIndex, job.ID)
 					select {
 					case <-ctx.Done():
 						sendValue(Result{
@@ -109,17 +123,13 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 							JobID:       job.ID,
 							Status:      "canceled",
 						})
-						// fmt.Printf("Воркер %d досрочно пытается завершить работу\n", workerIndex)
 					case <-time.After(time.Duration(job.Wait) * time.Second):
-						// Проверка, потому что обе ветки могут быть готовы одновременно
-						// И может выбраться именно эта ветка
 						if ctx.Err() != nil {
 							sendValue(Result{
 								WorkerIndex: workerIndex,
 								JobID:       job.ID,
 								Status:      "canceled",
 							})
-							// fmt.Printf("Воркер %d досрочно пытается завершить работу\n", workerIndex)
 						} else {
 							res := processTask(workerIndex, job)
 							if res.Status == "failed" && job.Attempt < 3 {
@@ -130,7 +140,6 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 										sendValue(res)
 									} else {
 										job.Attempt += 1
-										// fmt.Printf("Новая попытка %d для задачи с ID %d\n", job.Attempt, job.ID)
 										sendRetry(job)
 									}
 								case <-ctx.Done():
@@ -140,7 +149,6 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 							} else {
 								sendValue(res)
 							}
-							// fmt.Printf("Конец работы воркера %d, задачи %d\n", workerIndex, job.ID)
 						}
 					}
 				}
@@ -195,10 +203,10 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 				)
 			}
 
-			if len(resultSlice) != len(tt.tasks) {
+			if len(resultSlice) != tt.wantResultCbCallCount {
 				t.Errorf(
 					"expected len of results to be %d but got %d",
-					len(tt.tasks),
+					tt.wantResultCbCallCount,
 					len(resultSlice),
 				)
 			}
@@ -219,8 +227,10 @@ func TestNewSuccessfullProcessing(t *testing.T) {
 			}
 
 			taskMap := map[int]int{}
-			for _, t := range tt.tasks {
-				taskMap[t.ID] = taskMap[t.ID] + 1
+			if !tt.cancel {
+				for _, t := range tt.tasks {
+					taskMap[t.ID] = taskMap[t.ID] + 1
+				}
 			}
 
 			if !reflect.DeepEqual(resultMap, taskMap) {
@@ -353,7 +363,7 @@ func TestNewZeroWorkers(t *testing.T) {
 	}
 }
 
-func TestNewProcessingWithCanceled(t *testing.T) {
+func TestNewWithFailed(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -428,7 +438,6 @@ func TestNewProcessingWithCanceled(t *testing.T) {
 						return
 					}
 
-					// fmt.Printf("Начало работы воркера %d, задачи %d\n", workerIndex, job.ID)
 					select {
 					case <-ctx.Done():
 						sendValue(Result{
@@ -436,17 +445,13 @@ func TestNewProcessingWithCanceled(t *testing.T) {
 							JobID:       job.ID,
 							Status:      "canceled",
 						})
-						// fmt.Printf("Воркер %d досрочно пытается завершить работу\n", workerIndex)
 					case <-time.After(0):
-						// Проверка, потому что обе ветки могут быть готовы одновременно
-						// И может выбраться именно эта ветка
 						if ctx.Err() != nil {
 							sendValue(Result{
 								WorkerIndex: workerIndex,
 								JobID:       job.ID,
 								Status:      "canceled",
 							})
-							// fmt.Printf("Воркер %d досрочно пытается завершить работу\n", workerIndex)
 						} else {
 							res := processTask(workerIndex, job)
 							if res.Status == "failed" && job.Attempt < 3 {
@@ -457,7 +462,6 @@ func TestNewProcessingWithCanceled(t *testing.T) {
 										sendValue(res)
 									} else {
 										job.Attempt += 1
-										// fmt.Printf("Новая попытка %d для задачи с ID %d\n", job.Attempt, job.ID)
 										sendRetry(job)
 									}
 								case <-ctx.Done():
@@ -467,7 +471,6 @@ func TestNewProcessingWithCanceled(t *testing.T) {
 							} else {
 								sendValue(res)
 							}
-							// fmt.Printf("Конец работы воркера %d, задачи %d\n", workerIndex, job.ID)
 						}
 					}
 				}
@@ -494,7 +497,221 @@ func TestNewProcessingWithCanceled(t *testing.T) {
 
 			select {
 			case <-done:
-			case <-time.After(30 * time.Second):
+			case <-time.After(3 * time.Second):
+				t.Fatalf("function didn't finish in 3 seconds")
+			}
+
+			if tt.workersCount != int(processCbCallCount.Load()) {
+				t.Errorf(
+					"expected workers count to be %d but got %d",
+					tt.workersCount,
+					processCbCallCount.Load(),
+				)
+			}
+
+			if tt.wantProcessTaskCallCount != int(processTaskCount.Load()) {
+				t.Errorf(
+					"expected process task count to be %d but got %d",
+					tt.wantProcessTaskCallCount,
+					processTaskCount.Load(),
+				)
+			}
+
+			if resultCbCallCount != tt.wantResultCbCallCount {
+				t.Errorf(
+					"expected result cb count to be %d but got %d",
+					tt.wantResultCbCallCount,
+					resultCbCallCount,
+				)
+			}
+
+			if len(resultSlice) != len(tt.tasks) {
+				t.Errorf(
+					"expected len of results to be %d but got %d",
+					len(tt.tasks),
+					len(resultSlice),
+				)
+			}
+
+			for _, r := range resultSlice {
+				if r.JobID%2 == 0 && r.Status != "failed" {
+					t.Errorf(
+						"expected status of result to be %s but got %s",
+						"failed",
+						r.Status,
+					)
+				} else if r.JobID%2 != 0 && r.Status != "completed" {
+					t.Errorf(
+						"expected status of result to be %s but got %s",
+						"completed",
+						r.Status,
+					)
+				}
+			}
+
+			resultMap := map[int]int{}
+			for _, r := range resultSlice {
+				resultMap[r.JobID] = resultMap[r.JobID] + 1
+			}
+
+			taskMap := map[int]int{}
+			for _, t := range tt.tasks {
+				taskMap[t.ID] = taskMap[t.ID] + 1
+			}
+
+			if !reflect.DeepEqual(resultMap, taskMap) {
+				t.Errorf(
+					"expected result's ids to be %v\n but got %v",
+					taskMap,
+					resultMap,
+				)
+			}
+		})
+	}
+}
+
+func TestNewCanceledWhileWork(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                     string
+		tasks                    []task.Task
+		workersCount             int
+		wantProcessTaskCallCount int
+		wantResultCbCallCount    int
+	}{
+		{
+			name:                     "success three workers",
+			tasks:                    NewTaskList(20, 0),
+			workersCount:             3,
+			wantProcessTaskCallCount: 5,
+			wantResultCbCallCount:    5,
+		},
+		// {
+		// 	name:                     "success one worker",
+		// 	tasks:                    NewTaskList(20, 0),
+		// 	workersCount:             1,
+		// 	wantProcessTaskCallCount: 40,
+		// 	wantResultCbCallCount:    20,
+		// },
+		// {
+		// 	name:                     "more workers than tasks",
+		// 	tasks:                    NewTaskList(5, 0),
+		// 	workersCount:             10,
+		// 	wantProcessTaskCallCount: 9,
+		// 	wantResultCbCallCount:    5,
+		// },
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var processCbCallCount atomic.Int64
+			var processTaskCount atomic.Int64
+			resultCbCallCount := 0
+
+			testChan := make(chan bool, 3)
+
+			processCb := func(
+				ctx context.Context,
+				workerIndex int,
+				sendValue func(Result),
+				sendRetry func(value task.Task),
+				readTask func() (task.Task, bool)) {
+				processCbCallCount.Add(1)
+				processTask := func(workerIndex int, job task.Task) Result {
+					processTaskCount.Add(1)
+					if job.ID%2 == 0 {
+						return Result{
+							WorkerIndex: workerIndex,
+							JobID:       job.ID,
+							Status:      "failed",
+						}
+					} else {
+						return Result{
+							WorkerIndex: workerIndex,
+							JobID:       job.ID,
+							Status:      "completed",
+						}
+					}
+				}
+
+				for {
+					job, opened := readTask()
+
+					if !opened {
+						return
+					}
+
+					fmt.Println(job)
+
+					if processTaskCount.Load() == 5 {
+						fmt.Printf("Воркер %d ждет\n", workerIndex)
+						<-testChan
+					}
+
+					select {
+					case <-ctx.Done():
+						sendValue(Result{
+							WorkerIndex: workerIndex,
+							JobID:       job.ID,
+							Status:      "canceled",
+						})
+					case <-time.After(0):
+						if ctx.Err() != nil {
+							sendValue(Result{
+								WorkerIndex: workerIndex,
+								JobID:       job.ID,
+								Status:      "canceled",
+							})
+						} else {
+							res := processTask(workerIndex, job)
+							if res.Status == "failed" && job.Attempt < 3 {
+								select {
+								case <-time.After(0):
+									if ctx.Err() != nil {
+										res.Status = "canceled"
+										sendValue(res)
+									} else {
+										job.Attempt += 1
+										sendRetry(job)
+									}
+								case <-ctx.Done():
+									res.Status = "canceled"
+									sendValue(res)
+								}
+							} else {
+								sendValue(res)
+							}
+						}
+					}
+				}
+			}
+			resultSlice := make([]Result, 0, len(tt.tasks))
+
+			resultCb := func(r Result) {
+				resultCbCallCount += 1
+				resultSlice = append(resultSlice, r)
+			}
+
+			done := make(chan struct{})
+
+			go func() {
+				worker.New(
+					ctx,
+					tt.tasks,
+					tt.workersCount,
+					processCb,
+					resultCb,
+				)
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
 				t.Fatalf("function didn't finish in 3 seconds")
 			}
 
