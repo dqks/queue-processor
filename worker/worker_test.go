@@ -19,10 +19,9 @@ type Result struct {
 }
 
 func NewTaskList(n int, wait int) []task.Task {
-	tasks := make([]task.Task, 0, 20)
+	tasks := make([]task.Task, 0, n)
 
 	for i := 1; i <= n; i++ {
-		wait := wait
 		tasks = append(tasks, task.Task{
 			ID:      i,
 			Name:    "task " + strconv.Itoa(i),
@@ -34,7 +33,7 @@ func NewTaskList(n int, wait int) []task.Task {
 	return tasks
 }
 
-func TestNewSuccessfull(t *testing.T) {
+func TestNewSuccessful(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -581,6 +580,8 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 		wantResultCbCallCount    int
 		wantResultLen            int
 		wantTaskMap              map[int]int
+		wantCompletedCount       int
+		wantCanceledCount        int
 	}{
 		{
 			name:                     "success canceled",
@@ -597,6 +598,8 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 				5: 1,
 				6: 1,
 			},
+			wantCompletedCount: 3,
+			wantCanceledCount:  3,
 		},
 	}
 
@@ -608,14 +611,13 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 			var processCbCallCount atomic.Int64
 			var processTaskCount atomic.Int64
 			var processCount atomic.Int64
-			var sentJob atomic.Bool
 			resultCbCallCount := 0
 			var canceled atomic.Bool
 			var unlocked atomic.Bool
 			var wg sync.WaitGroup
 			var mu sync.Mutex
 
-			wg.Add(3)
+			wg.Add(tt.workersCount)
 			processCb := func(
 				ctx context.Context,
 				workerIndex int,
@@ -641,7 +643,7 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 						return
 					}
 
-					if sentJob.Load() && processCount.Load() >= 3 && !canceled.Load() {
+					if processCount.Load() >= 3 && !canceled.Load() {
 						wg.Done()
 						unlocked.Store(true)
 						mu.Unlock()
@@ -666,7 +668,6 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 								JobID:       job.ID,
 								Status:      "canceled",
 							})
-							sentJob.Store(true)
 						} else {
 							res := processTask(workerIndex, job)
 							if res.Status == "failed" && job.Attempt < 3 {
@@ -676,22 +677,18 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 										res.Status = "canceled"
 										sendValue(res)
 										mu.Unlock()
-										sentJob.Store(true)
 									} else {
 										job.Attempt += 1
 										sendRetry(job)
 										mu.Unlock()
-										sentJob.Store(true)
 									}
 								case <-ctx.Done():
 									res.Status = "canceled"
 									sendValue(res)
-									sentJob.Store(true)
 
 								}
 							} else {
 								sendValue(res)
-								sentJob.Store(true)
 							}
 						}
 					}
@@ -722,7 +719,7 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 
 			select {
 			case <-done:
-			case <-time.After(30 * time.Second):
+			case <-time.After(3 * time.Second):
 				t.Fatalf("function didn't finish in 3 seconds")
 			}
 
@@ -758,16 +755,32 @@ func TestNewCanceledDuringProcessing(t *testing.T) {
 				)
 			}
 
-			// TODO
-			// for _, r := range resultSlice {
-			// 	if r.Status != "completed" {
-			// 		t.Errorf(
-			// 			"expected status of result to be %s but got %s",
-			// 			"completed",
-			// 			r.Status,
-			// 		)
-			// 	}
-			// }
+			completedCount := 0
+			canceledCount := 0
+			for _, r := range resultSlice {
+				if r.Status == "completed" {
+					completedCount++
+				}
+				if r.Status == "canceled" {
+					canceledCount++
+				}
+			}
+
+			if tt.wantCompletedCount != completedCount {
+				t.Errorf(
+					"expected amount of completed tasks to be %d but got %d",
+					tt.wantCompletedCount,
+					completedCount,
+				)
+			}
+
+			if tt.wantCanceledCount != canceledCount {
+				t.Errorf(
+					"expected amount of canceled tasks to be %d but got %d",
+					tt.wantCanceledCount,
+					canceledCount,
+				)
+			}
 
 			resultMap := map[int]int{}
 			for _, r := range resultSlice {

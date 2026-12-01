@@ -4,27 +4,46 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// func processTask (workerIndex int, J) R - функция обработки работы
+// func retryCondition (res R) bool - условие ухода на retry
+// func getCanceled (workerIndex int, jobID int) - R возвращаем Result с canceled
+
+type ProcessCallbacks[J any, R any] struct {
+	processTask       func(ctx context.Context, job J) R
+	retryCondition    func(res R) bool
+	getCanceledResult func(job J) R
+}
+
+type Job[J any] struct {
+	Attempt int
+	Job     J
+}
 
 func New[J any, R any](
 	ctx context.Context,
 	jobs []J,
 	workerCount int,
-	processCb func(
-		ctx context.Context,
-		workerIndex int,
-		sendValue func(R),
-		sendRetry func(value J),
-		readTask func() (J, bool),
-	),
+	processCbs ProcessCallbacks[J, R],
 	resultCb func(result R),
 ) {
 	if len(jobs) == 0 || workerCount == 0 {
 		return
 	}
 
-	jobChan := make(chan J, len(jobs))
-	retryChan := make(chan J, len(jobs)*2)
+	// передавать по каналу
+	jobsToProcess := make([]Job[J], 0, len(jobs))
+	for _, j := range jobs {
+		jobsToProcess = append(jobsToProcess, Job[J]{
+			Attempt: 1,
+			Job:     j,
+		})
+	}
+
+	jobChan := make(chan Job[J], len(jobs))
+	retryChan := make(chan Job[J], len(jobs)*2)
 	resultChan := make(chan R, len(jobs))
 	retryClosed := false
 	var processedJobs = 0
@@ -36,11 +55,11 @@ func New[J any, R any](
 		resultChan <- value
 	}
 
-	sendRetry := func(value J) {
+	sendRetry := func(value Job[J]) {
 		retryChan <- value
 	}
 
-	readTask := func() (J, bool) {
+	readTask := func() (Job[J], bool) {
 		select {
 		case res, ok := <-retryChan:
 			return res, ok
@@ -49,7 +68,7 @@ func New[J any, R any](
 			if ctx.Err() != nil {
 				if sentJobs.Load() == 0 {
 					mu.Unlock()
-					return *new(J), false
+					return *new(Job[J]), false
 				}
 				if sentJobs.Load() == int64(processedJobs) && !retryClosed {
 					retryClosed = true
@@ -65,7 +84,7 @@ func New[J any, R any](
 		case <-ctx.Done():
 			// Если контекст отменяется и не отправлено ни одной работы
 			if sentJobs.Load() == 0 {
-				return *new(J), false
+				return *new(Job[J]), false
 			}
 			mu.Lock()
 			if sentJobs.Load() == int64(processedJobs) && !retryClosed {
@@ -79,23 +98,46 @@ func New[J any, R any](
 	}
 
 	for i := range len(jobs) {
-		jobChan <- jobs[i]
+		jobChan <- jobsToProcess[i]
 	}
 
-	processJobs := func(i int) {
+	processJobs := func() {
 		defer wg.Done()
-		processCb(
-			ctx,
-			i,
-			sendValue,
-			sendRetry,
-			readTask,
-		)
+		for {
+			job, opened := readTask()
+
+			if !opened {
+				return
+			}
+
+			if ctx.Err() != nil {
+				sendValue(processCbs.getCanceledResult(job.Job))
+				continue
+			}
+
+			result := processCbs.processTask(ctx, job.Job)
+
+			if processCbs.retryCondition(result) && job.Attempt < 3 {
+				select {
+				case <-time.After(1 * time.Second):
+					if ctx.Err() != nil {
+						sendValue(processCbs.getCanceledResult(job.Job))
+					} else {
+						job.Attempt += 1
+						sendRetry(job)
+					}
+				case <-ctx.Done():
+					sendValue(processCbs.getCanceledResult(job.Job))
+				}
+			} else {
+				sendValue(result)
+			}
+		}
 	}
 
-	for i := range workerCount {
+	for range workerCount {
 		wg.Add(1)
-		go processJobs(i)
+		go processJobs()
 	}
 
 	go func() {
