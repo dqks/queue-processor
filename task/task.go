@@ -5,10 +5,9 @@ import (
 )
 
 type Task struct {
-	ID      int
-	Name    string
-	Wait    int
-	Attempt int
+	ID   int
+	Name string
+	Wait int
 }
 
 // Возвращаем просто указатель потому что так принято и слайс уже содержит внутри себя указатель
@@ -19,10 +18,9 @@ func NewList(n int, wait int) []Task {
 	for i := 1; i <= n; i++ {
 		wait := wait
 		tasks = append(tasks, Task{
-			ID:      i,
-			Name:    "task " + strconv.Itoa(i),
-			Wait:    wait,
-			Attempt: 1,
+			ID:   i,
+			Name: "task " + strconv.Itoa(i),
+			Wait: wait,
 		})
 	}
 
