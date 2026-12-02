@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,9 +13,10 @@ import (
 // func getCanceled (workerIndex int, jobID int) - R возвращаем Result с canceled
 
 type ProcessCallbacks[J any, R any] struct {
-	processTask       func(ctx context.Context, job J) R
-	retryCondition    func(res R) bool
-	getCanceledResult func(job J) R
+	ProcessTask       func(ctx context.Context, job J) R
+	RetryCondition    func(res R) bool
+	GetCanceledResult func(job J) R
+	ProcessResult     func(res R)
 }
 
 type Job[J any] struct {
@@ -27,7 +29,6 @@ func New[J any, R any](
 	jobs []J,
 	workerCount int,
 	processCbs ProcessCallbacks[J, R],
-	resultCb func(result R),
 ) {
 	if len(jobs) == 0 || workerCount == 0 {
 		return
@@ -101,43 +102,82 @@ func New[J any, R any](
 		jobChan <- jobsToProcess[i]
 	}
 
-	processJobs := func() {
+	processJobs := func(workerIndex int) {
 		defer wg.Done()
 		for {
 			job, opened := readTask()
 
 			if !opened {
+				slog.Info(
+					"Окончательное закрытие воркера",
+				)
 				return
 			}
 
 			if ctx.Err() != nil {
-				sendValue(processCbs.getCanceledResult(job.Job))
+				slog.Info(
+					"Воркер досрочно пытается закончить работу",
+					slog.Int("worker_index", workerIndex),
+					slog.Any("job", job.Job),
+					slog.Any("attempt", job.Attempt),
+				)
+				sendValue(processCbs.GetCanceledResult(job.Job))
 				continue
 			}
 
-			result := processCbs.processTask(ctx, job.Job)
+			slog.Info(
+				"Начало работы воркера",
+				slog.Int("worker_index", workerIndex),
+				slog.Any("job", job.Job),
+				slog.Any("attempt", job.Attempt),
+			)
+			result := processCbs.ProcessTask(ctx, job.Job)
 
-			if processCbs.retryCondition(result) && job.Attempt < 3 {
+			if processCbs.RetryCondition(result) && job.Attempt < 3 {
 				select {
 				case <-time.After(1 * time.Second):
 					if ctx.Err() != nil {
-						sendValue(processCbs.getCanceledResult(job.Job))
+						slog.Info(
+							"Воркер досрочно пытается закончить работу",
+							slog.Int("worker_index", workerIndex),
+							slog.Any("job", job.Job),
+							slog.Any("attempt", job.Attempt),
+						)
+						sendValue(processCbs.GetCanceledResult(job.Job))
 					} else {
+						slog.Info(
+							"Отправка работы в retry",
+							slog.Int("worker_index", workerIndex),
+							slog.Any("job", job.Job),
+							slog.Any("attempt", job.Attempt),
+						)
 						job.Attempt += 1
 						sendRetry(job)
 					}
 				case <-ctx.Done():
-					sendValue(processCbs.getCanceledResult(job.Job))
+					slog.Info(
+						"Воркер досрочно пытается закончить работу",
+						slog.Int("worker_index", workerIndex),
+						slog.Any("job", job.Job),
+						slog.Any("attempt", job.Attempt),
+					)
+					sendValue(processCbs.GetCanceledResult(job.Job))
 				}
 			} else {
+				slog.Info(
+					"Конец работы воркера",
+					slog.Int("worker_index", workerIndex),
+					slog.Any("job", job.Job),
+					slog.Any("attempt", job.Attempt),
+				)
 				sendValue(result)
 			}
 		}
 	}
 
-	for range workerCount {
+	for i := range workerCount {
 		wg.Add(1)
-		go processJobs()
+		go processJobs(i)
 	}
 
 	go func() {
@@ -156,6 +196,6 @@ func New[J any, R any](
 		}
 		mu.Unlock()
 
-		resultCb(r)
+		processCbs.ProcessResult(r)
 	}
 }

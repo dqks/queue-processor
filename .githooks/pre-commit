@@ -17,7 +17,7 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-go test ./...
+go test -race ./...
 if [ $? -ne 0 ]; then
     echo "tests failed"
     exit 1
