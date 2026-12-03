@@ -4,6 +4,7 @@ import (
 	"context"
 	"queue-processor/worker"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -591,6 +592,10 @@ func TestNewCancelDuringProcessing(t *testing.T) {
 
 				done := make(chan struct{})
 
+				var wg sync.WaitGroup
+
+				wg.Add(3)
+
 				go func() {
 					worker.New(
 						ctx,
@@ -599,6 +604,8 @@ func TestNewCancelDuringProcessing(t *testing.T) {
 						worker.ProcessCallbacks[Job, Result]{
 							ProcessTask: func(ctx context.Context, job Job) Result {
 								processTaskCount.Add(1)
+								wg.Done()
+								wg.Wait()
 								cancel()
 								return Result{Status: "completed", JobID: job.ID}
 							},
@@ -646,6 +653,539 @@ func TestNewCancelDuringProcessing(t *testing.T) {
 						t.Errorf(
 							"expected status of result to be %s but got %s",
 							"completed",
+							r.Status,
+						)
+					}
+				}
+
+				resultMap := map[int]int{}
+				for _, r := range resultSlice {
+					resultMap[r.JobID] = resultMap[r.JobID] + 1
+				}
+
+				if !reflect.DeepEqual(resultMap, tt.wantTaskMap) {
+					t.Errorf(
+						"expected result's ids to be %v\n but got %v",
+						tt.wantTaskMap,
+						resultMap,
+					)
+				}
+			})
+		})
+	}
+}
+
+func TestNewCancelDuringRetryConditionCall(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                       string
+		jobs                       []Job
+		workersCount               int
+		needRerty                  bool
+		wantProcessTaskCallCount   int
+		wantResultCbCallCount      int
+		wantRetryConditionCount    int
+		wantGetCanceledResultCount int
+		wantTaskMap                map[int]int
+	}{
+		{
+			name:                       "tasks didn't need retry",
+			jobs:                       NewJobList(20),
+			workersCount:               3,
+			needRerty:                  false,
+			wantProcessTaskCallCount:   3,
+			wantResultCbCallCount:      3,
+			wantRetryConditionCount:    3,
+			wantGetCanceledResultCount: 0,
+			wantTaskMap: map[int]int{
+				1: 1,
+				2: 1,
+				3: 1,
+			},
+		},
+		{
+			name:                       "tasks needed retry",
+			jobs:                       NewJobList(20),
+			workersCount:               3,
+			needRerty:                  true,
+			wantProcessTaskCallCount:   3,
+			wantResultCbCallCount:      3,
+			wantRetryConditionCount:    3,
+			wantGetCanceledResultCount: 3,
+			wantTaskMap: map[int]int{
+				1: 1,
+				2: 1,
+				3: 1,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var processTaskCount atomic.Int64
+				var retryConditionCount atomic.Int64
+				var getCanceledResultCount atomic.Int64
+				resultCbCallCount := 0
+
+				resultSlice := make([]Result, 0, len(tt.jobs))
+
+				done := make(chan struct{})
+
+				var wg sync.WaitGroup
+				wg.Add(3)
+
+				go func() {
+					worker.New(
+						ctx,
+						tt.jobs,
+						tt.workersCount,
+						worker.ProcessCallbacks[Job, Result]{
+							ProcessTask: func(ctx context.Context, job Job) Result {
+								processTaskCount.Add(1)
+								return Result{Status: "completed", JobID: job.ID}
+							},
+							RetryCondition: func(res Result) bool {
+								retryConditionCount.Add(1)
+								wg.Done()
+								wg.Wait()
+								cancel()
+								return tt.needRerty
+							},
+							GetCanceledResult: func(job Job) Result {
+								getCanceledResultCount.Add(1)
+								return Result{Status: "canceled", JobID: job.ID}
+							},
+							ProcessResult: func(r Result) {
+								resultCbCallCount += 1
+								resultSlice = append(resultSlice, r)
+							},
+						},
+					)
+					close(done)
+				}()
+
+				select {
+				case <-done:
+				case <-time.After(60 * time.Second):
+					t.Fatalf("function didn't finish in 3 seconds")
+				}
+
+				checkCbCounts(
+					t,
+					ActualValues{
+						processTaskCallCount:   &processTaskCount,
+						retryConditionCount:    &retryConditionCount,
+						getCanceledResultCount: &getCanceledResultCount,
+						resultCbCallCount:      resultCbCallCount,
+					},
+					WantValues{
+						processTaskCallCount:   tt.wantProcessTaskCallCount,
+						retryConditionCount:    tt.wantRetryConditionCount,
+						getCanceledResultCount: tt.wantGetCanceledResultCount,
+						resultCbCallCount:      tt.wantResultCbCallCount,
+					},
+				)
+
+				for _, r := range resultSlice {
+					if tt.needRerty {
+						if r.Status != "canceled" {
+							t.Errorf(
+								"expected status of result to be %s but got %s",
+								"canceled",
+								r.Status,
+							)
+						}
+					} else {
+						if r.Status != "completed" {
+							t.Errorf(
+								"expected status of result to be %s but got %s",
+								"completed",
+								r.Status,
+							)
+						}
+					}
+				}
+
+				resultMap := map[int]int{}
+				for _, r := range resultSlice {
+					resultMap[r.JobID] = resultMap[r.JobID] + 1
+				}
+
+				if !reflect.DeepEqual(resultMap, tt.wantTaskMap) {
+					t.Errorf(
+						"expected result's ids to be %v\n but got %v",
+						tt.wantTaskMap,
+						resultMap,
+					)
+				}
+			})
+		})
+	}
+}
+
+func TestNewCancelDuringOneSecWait(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                       string
+		jobs                       []Job
+		workersCount               int
+		wantProcessTaskCallCount   int
+		wantResultCbCallCount      int
+		wantRetryConditionCount    int
+		wantGetCanceledResultCount int
+		wantTaskMap                map[int]int
+	}{
+		{
+			name:                       "success",
+			jobs:                       NewJobList(20),
+			workersCount:               3,
+			wantProcessTaskCallCount:   3,
+			wantResultCbCallCount:      3,
+			wantRetryConditionCount:    3,
+			wantGetCanceledResultCount: 3,
+			wantTaskMap: map[int]int{
+				1: 1,
+				2: 1,
+				3: 1,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var processTaskCount atomic.Int64
+				var retryConditionCount atomic.Int64
+				var getCanceledResultCount atomic.Int64
+				resultCbCallCount := 0
+
+				resultSlice := make([]Result, 0, len(tt.jobs))
+
+				done := make(chan struct{})
+				go func() {
+					worker.New(
+						ctx,
+						tt.jobs,
+						tt.workersCount,
+						worker.ProcessCallbacks[Job, Result]{
+							ProcessTask: func(ctx context.Context, job Job) Result {
+								processTaskCount.Add(1)
+								return Result{Status: "completed", JobID: job.ID}
+							},
+							RetryCondition: func(res Result) bool {
+								retryConditionCount.Add(1)
+								return true
+							},
+							GetCanceledResult: func(job Job) Result {
+								getCanceledResultCount.Add(1)
+								return Result{Status: "canceled", JobID: job.ID}
+							},
+							ProcessResult: func(r Result) {
+								resultCbCallCount += 1
+								resultSlice = append(resultSlice, r)
+							},
+						},
+					)
+					close(done)
+				}()
+
+				synctest.Wait()
+				cancel()
+
+				select {
+				case <-done:
+				case <-time.After(60 * time.Second):
+					t.Fatalf("function didn't finish in 60 seconds")
+				}
+
+				checkCbCounts(
+					t,
+					ActualValues{
+						processTaskCallCount:   &processTaskCount,
+						retryConditionCount:    &retryConditionCount,
+						getCanceledResultCount: &getCanceledResultCount,
+						resultCbCallCount:      resultCbCallCount,
+					},
+					WantValues{
+						processTaskCallCount:   tt.wantProcessTaskCallCount,
+						retryConditionCount:    tt.wantRetryConditionCount,
+						getCanceledResultCount: tt.wantGetCanceledResultCount,
+						resultCbCallCount:      tt.wantResultCbCallCount,
+					},
+				)
+
+				for _, r := range resultSlice {
+					if r.Status != "canceled" {
+						t.Errorf(
+							"expected status of result to be %s but got %s",
+							"canceled",
+							r.Status,
+						)
+					}
+				}
+
+				resultMap := map[int]int{}
+				for _, r := range resultSlice {
+					resultMap[r.JobID] = resultMap[r.JobID] + 1
+				}
+
+				if !reflect.DeepEqual(resultMap, tt.wantTaskMap) {
+					t.Errorf(
+						"expected result's ids to be %v\n but got %v",
+						tt.wantTaskMap,
+						resultMap,
+					)
+				}
+			})
+		})
+	}
+}
+
+// TODO по всей видости придется писать тестовый хук для воркера =(
+// func TestNewCancelAfterOneSecWait(t *testing.T) {
+// 	t.Parallel()
+
+// 	tests := []struct {
+// 		name                       string
+// 		jobs                       []Job
+// 		workersCount               int
+// 		wantProcessTaskCallCount   int
+// 		wantResultCbCallCount      int
+// 		wantRetryConditionCount    int
+// 		wantGetCanceledResultCount int
+// 		wantTaskMap                map[int]int
+// 	}{
+// 		{
+// 			name:                       "success three workers",
+// 			jobs:                       NewJobList(20),
+// 			workersCount:               3,
+// 			wantProcessTaskCallCount:   3,
+// 			wantResultCbCallCount:      3,
+// 			wantRetryConditionCount:    3,
+// 			wantGetCanceledResultCount: 3,
+// 			wantTaskMap: map[int]int{
+// 				1: 1,
+// 				2: 1,
+// 				3: 1,
+// 			},
+// 		},
+// 	}
+
+// 	for _, tt := range tests {
+// 		t.Run(tt.name, func(t *testing.T) {
+// 			synctest.Test(t, func(t *testing.T) {
+// 				ctx, cancel := context.WithCancel(context.Background())
+// 				defer cancel()
+
+// 				var processTaskCount atomic.Int64
+// 				var retryConditionCount atomic.Int64
+// 				var getCanceledResultCount atomic.Int64
+// 				resultCbCallCount := 0
+
+// 				resultSlice := make([]Result, 0, len(tt.jobs))
+
+// 				done := make(chan struct{})
+
+// 				go func() {
+// 					worker.New(
+// 						ctx,
+// 						tt.jobs,
+// 						tt.workersCount,
+// 						worker.ProcessCallbacks[Job, Result]{
+// 							ProcessTask: func(ctx context.Context, job Job) Result {
+// 								processTaskCount.Add(1)
+// 								return Result{Status: "completed", JobID: job.ID}
+// 							},
+// 							RetryCondition: func(res Result) bool {
+// 								retryConditionCount.Add(1)
+// 								return true
+// 							},
+// 							GetCanceledResult: func(job Job) Result {
+// 								getCanceledResultCount.Add(1)
+
+// 								return Result{Status: "canceled", JobID: job.ID}
+// 							},
+// 							ProcessResult: func(r Result) {
+// 								resultCbCallCount += 1
+// 								resultSlice = append(resultSlice, r)
+// 							},
+// 						},
+// 					)
+// 					close(done)
+// 				}()
+// 				synctest.Wait()
+// 				time.Sleep(1 * time.Second)
+// 				synctest.Wait()
+// 				cancel()
+
+// 				select {
+// 				case <-done:
+// 				case <-time.After(60 * time.Second):
+// 					t.Fatalf("function didn't finish in 60 seconds")
+// 				}
+
+// 				checkCbCounts(
+// 					t,
+// 					ActualValues{
+// 						processTaskCallCount:   &processTaskCount,
+// 						retryConditionCount:    &retryConditionCount,
+// 						getCanceledResultCount: &getCanceledResultCount,
+// 						resultCbCallCount:      resultCbCallCount,
+// 					},
+// 					WantValues{
+// 						processTaskCallCount:   tt.wantProcessTaskCallCount,
+// 						retryConditionCount:    tt.wantRetryConditionCount,
+// 						getCanceledResultCount: tt.wantGetCanceledResultCount,
+// 						resultCbCallCount:      tt.wantResultCbCallCount,
+// 					},
+// 				)
+
+// 				for _, r := range resultSlice {
+// 					if r.Status != "canceled" {
+// 						t.Errorf(
+// 							"expected status of result to be %s but got %s",
+// 							"canceled",
+// 							r.Status,
+// 						)
+// 					}
+// 				}
+
+// 				resultMap := map[int]int{}
+// 				for _, r := range resultSlice {
+// 					resultMap[r.JobID] = resultMap[r.JobID] + 1
+// 				}
+
+// 				if !reflect.DeepEqual(resultMap, tt.wantTaskMap) {
+// 					t.Errorf(
+// 						"expected result's ids to be %v\n but got %v",
+// 						tt.wantTaskMap,
+// 						resultMap,
+// 					)
+// 				}
+// 			})
+// 		})
+// 	}
+// }
+
+func TestNewWorkerCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                       string
+		jobs                       []Job
+		workersCount               int
+		wantProcessTaskCallCount   int
+		wantResultCbCallCount      int
+		wantRetryConditionCount    int
+		wantGetCanceledResultCount int
+		wantTaskMap                map[int]int
+	}{
+		{
+			name:                       "success",
+			jobs:                       NewJobList(20),
+			workersCount:               3,
+			wantProcessTaskCallCount:   3,
+			wantResultCbCallCount:      3,
+			wantRetryConditionCount:    3,
+			wantGetCanceledResultCount: 3,
+			wantTaskMap: map[int]int{
+				1: 1,
+				2: 1,
+				3: 1,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var processTaskCount atomic.Int64
+				var retryConditionCount atomic.Int64
+				var getCanceledResultCount atomic.Int64
+				resultCbCallCount := 0
+
+				resultSlice := make([]Result, 0, len(tt.jobs))
+
+				done := make(chan struct{})
+
+				go func() {
+					worker.New(
+						ctx,
+						tt.jobs,
+						tt.workersCount,
+						worker.ProcessCallbacks[Job, Result]{
+							ProcessTask: func(ctx context.Context, job Job) Result {
+								processTaskCount.Add(1)
+								return Result{Status: "completed", JobID: job.ID}
+							},
+							RetryCondition: func(res Result) bool {
+								retryConditionCount.Add(1)
+								return true
+							},
+							GetCanceledResult: func(job Job) Result {
+								getCanceledResultCount.Add(1)
+
+								return Result{Status: "canceled", JobID: job.ID}
+							},
+							ProcessResult: func(r Result) {
+								resultCbCallCount += 1
+								resultSlice = append(resultSlice, r)
+							},
+						},
+					)
+					close(done)
+				}()
+
+				synctest.Wait()
+
+				if processTaskCount.Load() != int64(tt.workersCount) {
+					t.Errorf(
+						"expected worker count to be %d but got %d",
+						tt.workersCount,
+						processTaskCount.Load(),
+					)
+				}
+				cancel()
+
+				select {
+				case <-done:
+				case <-time.After(60 * time.Second):
+					t.Fatalf("function didn't finish in 60 seconds")
+				}
+
+				checkCbCounts(
+					t,
+					ActualValues{
+						processTaskCallCount:   &processTaskCount,
+						retryConditionCount:    &retryConditionCount,
+						getCanceledResultCount: &getCanceledResultCount,
+						resultCbCallCount:      resultCbCallCount,
+					},
+					WantValues{
+						processTaskCallCount:   tt.wantProcessTaskCallCount,
+						retryConditionCount:    tt.wantRetryConditionCount,
+						getCanceledResultCount: tt.wantGetCanceledResultCount,
+						resultCbCallCount:      tt.wantResultCbCallCount,
+					},
+				)
+
+				for _, r := range resultSlice {
+					if r.Status != "canceled" {
+						t.Errorf(
+							"expected status of result to be %s but got %s",
+							"canceled",
 							r.Status,
 						)
 					}
