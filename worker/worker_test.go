@@ -547,231 +547,123 @@ func TestNewWithFailedUnrecovered(t *testing.T) {
 	}
 }
 
-// func TestNewCanceledDuringProcessing(t *testing.T) {
-// 	t.Parallel()
+func TestNewCancelDuringProcessing(t *testing.T) {
+	t.Parallel()
 
-// 	tests := []struct {
-// 		name                     string
-// 		tasks                    []task.Task
-// 		workersCount             int
-// 		wantProcessTaskCallCount int
-// 		wantResultCbCallCount    int
-// 		wantResultLen            int
-// 		wantTaskMap              map[int]int
-// 		wantCompletedCount       int
-// 		wantCanceledCount        int
-// 	}{
-// 		{
-// 			name:                     "success canceled",
-// 			tasks:                    NewTaskList(20, 0),
-// 			workersCount:             3,
-// 			wantProcessTaskCallCount: 3,
-// 			wantResultCbCallCount:    6,
-// 			wantResultLen:            6,
-// 			wantTaskMap: map[int]int{
-// 				1: 1,
-// 				2: 1,
-// 				3: 1,
-// 				4: 1,
-// 				5: 1,
-// 				6: 1,
-// 			},
-// 			wantCompletedCount: 3,
-// 			wantCanceledCount:  3,
-// 		},
-// 	}
+	tests := []struct {
+		name                       string
+		jobs                       []Job
+		workersCount               int
+		wantProcessTaskCallCount   int
+		wantResultCbCallCount      int
+		wantRetryConditionCount    int
+		wantGetCanceledResultCount int
+		wantTaskMap                map[int]int
+	}{
+		{
+			name:                       "success three workers",
+			jobs:                       NewJobList(20),
+			workersCount:               3,
+			wantProcessTaskCallCount:   3,
+			wantResultCbCallCount:      3,
+			wantRetryConditionCount:    3,
+			wantGetCanceledResultCount: 0,
+			wantTaskMap: map[int]int{
+				1: 1,
+				2: 1,
+				3: 1,
+			},
+		},
+	}
 
-// 	for _, tt := range tests {
-// 		t.Run(tt.name, func(t *testing.T) {
-// 			ctx, cancel := context.WithCancel(context.Background())
-// 			defer cancel()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-// 			var processCbCallCount atomic.Int64
-// 			var processTaskCount atomic.Int64
-// 			var processCount atomic.Int64
-// 			resultCbCallCount := 0
-// 			var canceled atomic.Bool
-// 			var unlocked atomic.Bool
-// 			var wg sync.WaitGroup
-// 			var mu sync.Mutex
+				var processTaskCount atomic.Int64
+				var retryConditionCount atomic.Int64
+				var getCanceledResultCount atomic.Int64
+				resultCbCallCount := 0
 
-// 			wg.Add(tt.workersCount)
-// 			processCb := func(
-// 				ctx context.Context,
-// 				workerIndex int,
-// 				sendValue func(Result),
-// 				sendRetry func(value task.Task),
-// 				readTask func() (task.Task, bool)) {
-// 				processCbCallCount.Add(1)
-// 				processTask := func(workerIndex int, job task.Task) Result {
-// 					defer processTaskCount.Add(1)
-// 					return Result{
-// 						WorkerIndex: workerIndex,
-// 						JobID:       job.ID,
-// 						Status:      "completed",
-// 					}
-// 				}
+				resultSlice := make([]Result, 0, len(tt.jobs))
 
-// 				for {
-// 					mu.Lock()
+				done := make(chan struct{})
 
-// 					job, opened := readTask()
-// 					if !opened {
-// 						mu.Unlock()
-// 						return
-// 					}
+				go func() {
+					worker.New(
+						ctx,
+						tt.jobs,
+						tt.workersCount,
+						worker.ProcessCallbacks[Job, Result]{
+							ProcessTask: func(ctx context.Context, job Job) Result {
+								processTaskCount.Add(1)
+								cancel()
+								return Result{Status: "completed", JobID: job.ID}
+							},
+							RetryCondition: func(res Result) bool {
+								retryConditionCount.Add(1)
+								return false
+							},
+							GetCanceledResult: func(job Job) Result {
+								getCanceledResultCount.Add(1)
+								return Result{Status: "canceled", JobID: job.ID}
+							},
+							ProcessResult: func(r Result) {
+								resultCbCallCount += 1
+								resultSlice = append(resultSlice, r)
+							},
+						},
+					)
+					close(done)
+				}()
 
-// 					if processCount.Load() >= 3 && !canceled.Load() {
-// 						wg.Done()
-// 						unlocked.Store(true)
-// 						mu.Unlock()
-// 						wg.Wait()
-// 						cancel()
-// 						canceled.Store(true)
-// 					}
+				select {
+				case <-done:
+				case <-time.After(60 * time.Second):
+					t.Fatalf("function didn't finish in 3 seconds")
+				}
 
-// 					processCount.Add(1)
+				checkCbCounts(
+					t,
+					ActualValues{
+						processTaskCallCount:   &processTaskCount,
+						retryConditionCount:    &retryConditionCount,
+						getCanceledResultCount: &getCanceledResultCount,
+						resultCbCallCount:      resultCbCallCount,
+					},
+					WantValues{
+						processTaskCallCount:   tt.wantProcessTaskCallCount,
+						retryConditionCount:    tt.wantRetryConditionCount,
+						getCanceledResultCount: tt.wantGetCanceledResultCount,
+						resultCbCallCount:      tt.wantResultCbCallCount,
+					},
+				)
 
-// 					select {
-// 					case <-ctx.Done():
-// 						sendValue(Result{
-// 							WorkerIndex: workerIndex,
-// 							JobID:       job.ID,
-// 							Status:      "canceled",
-// 						})
-// 					case <-time.After(0):
-// 						if ctx.Err() != nil {
-// 							sendValue(Result{
-// 								WorkerIndex: workerIndex,
-// 								JobID:       job.ID,
-// 								Status:      "canceled",
-// 							})
-// 						} else {
-// 							res := processTask(workerIndex, job)
-// 							if res.Status == "failed" && job.Attempt < 3 {
-// 								select {
-// 								case <-time.After(0):
-// 									if ctx.Err() != nil {
-// 										res.Status = "canceled"
-// 										sendValue(res)
-// 										mu.Unlock()
-// 									} else {
-// 										job.Attempt += 1
-// 										sendRetry(job)
-// 										mu.Unlock()
-// 									}
-// 								case <-ctx.Done():
-// 									res.Status = "canceled"
-// 									sendValue(res)
+				for _, r := range resultSlice {
+					if r.Status != "completed" {
+						t.Errorf(
+							"expected status of result to be %s but got %s",
+							"completed",
+							r.Status,
+						)
+					}
+				}
 
-// 								}
-// 							} else {
-// 								sendValue(res)
-// 							}
-// 						}
-// 					}
-// 					if !unlocked.Load() {
-// 						mu.Unlock()
-// 					}
-// 				}
-// 			}
-// 			resultSlice := make([]Result, 0, len(tt.tasks))
+				resultMap := map[int]int{}
+				for _, r := range resultSlice {
+					resultMap[r.JobID] = resultMap[r.JobID] + 1
+				}
 
-// 			resultCb := func(r Result) {
-// 				resultCbCallCount += 1
-// 				resultSlice = append(resultSlice, r)
-// 			}
-
-// 			done := make(chan struct{})
-
-// 			go func() {
-// 				worker.New(
-// 					ctx,
-// 					tt.tasks,
-// 					tt.workersCount,
-// 					processCb,
-// 					resultCb,
-// 				)
-// 				close(done)
-// 			}()
-
-// 			select {
-// 			case <-done:
-// 			case <-time.After(3 * time.Second):
-// 				t.Fatalf("function didn't finish in 3 seconds")
-// 			}
-
-// 			if tt.workersCount != int(processCbCallCount.Load()) {
-// 				t.Errorf(
-// 					"expected workers count to be %d but got %d",
-// 					tt.workersCount,
-// 					processCbCallCount.Load(),
-// 				)
-// 			}
-
-// 			if tt.wantProcessTaskCallCount != int(processTaskCount.Load()) {
-// 				t.Errorf(
-// 					"expected process task count to be %d but got %d",
-// 					tt.wantProcessTaskCallCount,
-// 					processTaskCount.Load(),
-// 				)
-// 			}
-
-// 			if resultCbCallCount != tt.wantResultCbCallCount {
-// 				t.Errorf(
-// 					"expected result cb count to be %d but got %d",
-// 					tt.wantResultCbCallCount,
-// 					resultCbCallCount,
-// 				)
-// 			}
-
-// 			if len(resultSlice) != tt.wantResultLen {
-// 				t.Errorf(
-// 					"expected len of results to be %d but got %d",
-// 					len(tt.tasks),
-// 					len(resultSlice),
-// 				)
-// 			}
-
-// 			completedCount := 0
-// 			canceledCount := 0
-// 			for _, r := range resultSlice {
-// 				if r.Status == "completed" {
-// 					completedCount++
-// 				}
-// 				if r.Status == "canceled" {
-// 					canceledCount++
-// 				}
-// 			}
-
-// 			if tt.wantCompletedCount != completedCount {
-// 				t.Errorf(
-// 					"expected amount of completed tasks to be %d but got %d",
-// 					tt.wantCompletedCount,
-// 					completedCount,
-// 				)
-// 			}
-
-// 			if tt.wantCanceledCount != canceledCount {
-// 				t.Errorf(
-// 					"expected amount of canceled tasks to be %d but got %d",
-// 					tt.wantCanceledCount,
-// 					canceledCount,
-// 				)
-// 			}
-
-// 			resultMap := map[int]int{}
-// 			for _, r := range resultSlice {
-// 				resultMap[r.JobID] = resultMap[r.JobID] + 1
-// 			}
-
-// 			if !reflect.DeepEqual(resultMap, tt.wantTaskMap) {
-// 				t.Errorf(
-// 					"expected result's ids to be %v\n but got %v",
-// 					tt.wantTaskMap,
-// 					resultMap,
-// 				)
-// 			}
-// 		})
-// 	}
-// }
+				if !reflect.DeepEqual(resultMap, tt.wantTaskMap) {
+					t.Errorf(
+						"expected result's ids to be %v\n but got %v",
+						tt.wantTaskMap,
+						resultMap,
+					)
+				}
+			})
+		})
+	}
+}
