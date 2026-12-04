@@ -510,8 +510,9 @@ func TestNewWithFailedWithRecover(t *testing.T) {
 					})
 
 				for _, r := range resultSlice {
-					fmt.Println(r)
-					if r.JobID%2 != 0 && r.Status != "completed" && tt.attemptsToSuccess == r.Attempt {
+					if r.JobID%2 != 0 &&
+						r.Status != "completed" &&
+						tt.attemptsToSuccess == r.Attempt {
 						t.Errorf(
 							"expected status of result to be %s but got %s",
 							"failed",
@@ -1327,7 +1328,7 @@ func TestNewSaveFailedOnCancelOnThirdRetry(t *testing.T) {
 					})
 
 				for _, r := range resultSlice {
-					if r.Status != "failed" {
+					if r.Status != "failed" || r.Attempt != 3 {
 						t.Errorf(
 							"expected status of result to be %s but got %s",
 							"failed",
