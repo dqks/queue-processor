@@ -2,16 +2,11 @@ package worker
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-// func processTask (workerIndex int, J) R - функция обработки работы
-// func retryCondition (res R) bool - условие ухода на retry
-// func getCanceled (workerIndex int, jobID int) - R возвращаем Result с canceled
 
 type ProcessCallbacks[J any, R any] struct {
 	ProcessTask       func(ctx context.Context, job J) R
@@ -20,7 +15,7 @@ type ProcessCallbacks[J any, R any] struct {
 	ProcessResult     func(res R)
 }
 
-type Job[J any] struct {
+type job[J any] struct {
 	Attempt int
 	Job     J
 }
@@ -35,17 +30,8 @@ func New[J any, R any](
 		return
 	}
 
-	// передавать по каналу
-	jobsToProcess := make([]Job[J], 0, len(jobs))
-	for _, j := range jobs {
-		jobsToProcess = append(jobsToProcess, Job[J]{
-			Attempt: 1,
-			Job:     j,
-		})
-	}
-
-	jobChan := make(chan Job[J], len(jobs))
-	retryChan := make(chan Job[J], len(jobs)*2)
+	jobChan := make(chan job[J], len(jobs))
+	retryChan := make(chan job[J], len(jobs)*2)
 	resultChan := make(chan R, len(jobs))
 	retryClosed := false
 	var processedJobs = 0
@@ -57,11 +43,11 @@ func New[J any, R any](
 		resultChan <- value
 	}
 
-	sendRetry := func(value Job[J]) {
+	sendRetry := func(value job[J]) {
 		retryChan <- value
 	}
 
-	readTask := func() (Job[J], bool) {
+	readTask := func() (job[J], bool) {
 		select {
 		case res, ok := <-retryChan:
 			return res, ok
@@ -70,7 +56,7 @@ func New[J any, R any](
 			if ctx.Err() != nil {
 				if sentJobs.Load() == 0 {
 					mu.Unlock()
-					return *new(Job[J]), false
+					return *new(job[J]), false
 				}
 				if sentJobs.Load() == int64(processedJobs) && !retryClosed {
 					retryClosed = true
@@ -86,7 +72,7 @@ func New[J any, R any](
 		case <-ctx.Done():
 			// Если контекст отменяется и не отправлено ни одной работы
 			if sentJobs.Load() == 0 {
-				return *new(Job[J]), false
+				return *new(job[J]), false
 			}
 			mu.Lock()
 			if sentJobs.Load() == int64(processedJobs) && !retryClosed {
@@ -100,7 +86,10 @@ func New[J any, R any](
 	}
 
 	for i := range len(jobs) {
-		jobChan <- jobsToProcess[i]
+		jobChan <- job[J]{
+			Attempt: 1,
+			Job:     jobs[i],
+		}
 	}
 
 	processJobs := func(workerIndex int) {
@@ -138,7 +127,7 @@ func New[J any, R any](
 				select {
 				case <-time.After(1 * time.Second):
 					if ctx.Err() != nil {
-						fmt.Println("ПОПАЛИ КУДА НАДО БЫЛО")
+						// fmt.Println("ПОПАЛИ КУДА НАДО БЫЛО")
 						slog.Info(
 							"Воркер досрочно пытается закончить работу",
 							slog.Int("worker_index", workerIndex),
@@ -157,7 +146,8 @@ func New[J any, R any](
 						sendRetry(job)
 					}
 				case <-ctx.Done():
-					fmt.Println("ПРОМАХНУЛИСЬ")
+					// попасть сюда и проверить что failed
+					// fmt.Println("ПРОМАХНУЛИСЬ")
 					slog.Info(
 						"Воркер досрочно пытается закончить работу",
 						slog.Int("worker_index", workerIndex),
