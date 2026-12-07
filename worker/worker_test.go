@@ -3,6 +3,7 @@ package worker_test
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"queue-processor/worker"
 	"reflect"
 	"sync"
@@ -1693,12 +1694,12 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 	}{
 		{
 			name:                       "success",
-			jobs:                       NewJobList(2),
+			jobs:                       NewJobList(1),
 			workersCount:               1,
-			wantProcessTaskCallCount:   3,
+			wantProcessTaskCallCount:   1,
 			wantResultCbCallCount:      1,
-			wantRetryConditionCount:    3,
-			wantGetCanceledResultCount: 0,
+			wantRetryConditionCount:    1,
+			wantGetCanceledResultCount: 1,
 		},
 	}
 
@@ -1708,7 +1709,7 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 
-				jobs := make([]JobWithAttempts, 0, len(tt.jobs)*2)
+				jobs := make([]JobWithAttempts, 0, len(tt.jobs))
 
 				for i := range tt.jobs {
 					jobs = append(jobs, JobWithAttempts{
@@ -1755,17 +1756,20 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 							ProcessResult: func(r ResultWithAttempts) {
 								resultCbCallCount.Add(1)
 								resultSlice = append(resultSlice, r)
-								cancel()
 							},
 						},
 					)
 					close(done)
 				}()
 
+				time.Sleep(1 * time.Second)
+				cancel()
+				synctest.Wait()
+
 				select {
 				case <-done:
-				case <-time.After(60 * time.Second):
-					t.Fatalf("function didn't finish in 60 seconds")
+				case <-time.After(3 * time.Second):
+					t.Fatalf("function didn't finish in 3 seconds")
 				}
 
 				checkCbCounts(
@@ -1785,15 +1789,127 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 				)
 
 				for _, r := range resultSlice {
-					if r.Status != "failed" {
+					if r.Status != "canceled" {
 						t.Errorf(
 							"expected status of result to be %s but got %s",
-							"failed",
+							"canceled",
 							r.Status,
 						)
 					}
 
-					if r.Attempt != 3 {
+					if r.Attempt != 1 {
+						t.Errorf(
+							"expected attempts of result to be %d but got %d",
+							1,
+							r.Attempt,
+						)
+					}
+				}
+				fmt.Println(resultSlice)
+			})
+		})
+	}
+}
+
+func TestNewStress(t *testing.T) {
+	t.Parallel()
+
+	type JobWithWait struct {
+		ID, Wait int
+		Attempt  *atomic.Int64
+	}
+
+	newJobList := func(n int) []JobWithWait {
+		j := make([]JobWithWait, 0, n)
+		for i := 1; i <= n; i++ {
+			j = append(j, JobWithWait{
+				ID:      i,
+				Wait:    rand.IntN(3-1+1) + 1,
+				Attempt: &atomic.Int64{},
+			})
+		}
+		return j
+	}
+
+	tests := []struct {
+		name         string
+		jobs         []JobWithWait
+		workersCount int
+	}{
+		{
+			name:         "success",
+			jobs:         newJobList(100),
+			workersCount: 10,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				resultSlice := make([]ResultWithAttempts, 0, len(tt.jobs))
+
+				done := make(chan struct{})
+				go func() {
+					worker.New(
+						ctx,
+						tt.jobs,
+						tt.workersCount,
+						worker.ProcessCallbacks[JobWithWait, ResultWithAttempts]{
+							ProcessTask: func(ctx context.Context, job JobWithWait) ResultWithAttempts {
+								job.Attempt.Add(1)
+								select {
+								case <-ctx.Done():
+									return ResultWithAttempts{
+										JobID:  job.ID,
+										Status: "canceled",
+									}
+								case <-time.After(time.Duration(job.Wait) * time.Second):
+									if ctx.Err() != nil {
+										return ResultWithAttempts{
+											JobID:  job.ID,
+											Status: "canceled",
+										}
+									} else {
+										status := [2]string{"failed", "completed"}
+										result := ResultWithAttempts{
+											JobID:  job.ID,
+											Status: status[rand.IntN(2)],
+										}
+										return result
+									}
+								}
+							},
+							RetryCondition: func(res ResultWithAttempts) bool {
+								return res.Status == "failed"
+							},
+							GetCanceledResult: func(job JobWithWait) ResultWithAttempts {
+								return ResultWithAttempts{
+									JobID:  job.ID,
+									Status: "canceled",
+								}
+							},
+							ProcessResult: func(r ResultWithAttempts) {
+								resultSlice = append(resultSlice, r)
+							},
+						},
+					)
+					close(done)
+				}()
+
+				time.Sleep(time.Duration(rand.IntN(40-1+1)+1) * time.Second)
+				cancel()
+
+				select {
+				case <-done:
+				case <-time.After(60 * time.Second):
+					t.Fatalf("function didn't finish in 60 seconds")
+				}
+
+				for _, r := range resultSlice {
+					if r.Attempt > 3 {
 						t.Errorf(
 							"expected attempts of result to be %d but got %d",
 							3,
@@ -1801,7 +1917,18 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 						)
 					}
 				}
-				fmt.Println(resultSlice)
+
+				resultMap := map[int]int{}
+				for _, r := range resultSlice {
+					resultMap[r.JobID] = resultMap[r.JobID] + 1
+					if resultMap[r.JobID] > 1 {
+						t.Errorf(
+							"unexpected duplicate of job appeared in the results with id %d which is duplicated %d times",
+							r.JobID,
+							resultMap[r.JobID],
+						)
+					}
+				}
 			})
 		})
 	}
