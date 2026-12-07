@@ -127,7 +127,6 @@ func New[J any, R any](
 				select {
 				case <-time.After(1 * time.Second):
 					if ctx.Err() != nil {
-						// fmt.Println("ПОПАЛИ КУДА НАДО БЫЛО")
 						slog.Info(
 							"Воркер досрочно пытается закончить работу",
 							slog.Int("worker_index", workerIndex),
@@ -146,8 +145,6 @@ func New[J any, R any](
 						sendRetry(job)
 					}
 				case <-ctx.Done():
-					// попасть сюда и проверить что failed
-					// fmt.Println("ПРОМАХНУЛИСЬ")
 					slog.Info(
 						"Воркер досрочно пытается закончить работу",
 						slog.Int("worker_index", workerIndex),
