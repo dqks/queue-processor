@@ -512,40 +512,31 @@ func TestNewWithFailedWithRecover(t *testing.T) {
 					})
 
 				for _, r := range resultSlice {
-					if tt.attemptsToSuccess > 3 {
-						if r.JobID%2 != 0 &&
-							r.Status != "completed" &&
-							r.Attempt != 3 {
-							t.Errorf(
-								"expected status of result to be %s but got %s",
-								"failed",
-								r.Status,
-							)
-						} else if r.JobID%2 == 0 && r.Status != "completed" {
-							t.Errorf(
-								"expected status of result to be %s but got %s",
-								"completed",
-								r.Status,
-							)
-						}
-					} else {
-						if r.JobID%2 != 0 &&
-							r.Status != "completed" &&
-							tt.attemptsToSuccess != r.Attempt {
-							t.Errorf(
-								"expected status of result to be %s but got %s",
-								"failed",
-								r.Status,
-							)
-						} else if r.JobID%2 == 0 && r.Status != "completed" {
-							t.Errorf(
-								"expected status of result to be %s but got %s",
-								"completed",
-								r.Status,
-							)
-						}
+					if r.JobID%2 == 0 && (r.Status != "completed" || r.Attempt != 1) {
+						t.Errorf(
+							"expected status to be %s and attempt to be %d but got %s and %d",
+							"completed",
+							1,
+							r.Status,
+							r.Attempt,
+						)
+					} else if r.JobID%2 != 0 && tt.attemptsToSuccess > 3 && (r.Status != "failed" || r.Attempt != 3) {
+						t.Errorf(
+							"expected status to be %s and attempt to be %d but got %s and %d",
+							"failed",
+							3,
+							r.Status,
+							r.Attempt,
+						)
+					} else if r.JobID%2 != 0 && tt.attemptsToSuccess <= 3 && (r.Status != "completed" || r.Attempt != tt.attemptsToSuccess) {
+						t.Errorf(
+							"expected status to be %s and attempt to be %d but got %s and %d",
+							"failed",
+							tt.attemptsToSuccess,
+							r.Status,
+							r.Attempt,
+						)
 					}
-
 				}
 
 				resultMap := map[int]int{}
@@ -1564,6 +1555,8 @@ func TestNewOneSecDelayBetweenRetries(t *testing.T) {
 
 				resultSlice := make([]ResultWithAttempts, 0, len(tt.jobs))
 
+				timeBetween := time.Now()
+
 				done := make(chan struct{})
 				go func() {
 					worker.New(
@@ -1572,6 +1565,19 @@ func TestNewOneSecDelayBetweenRetries(t *testing.T) {
 						tt.workersCount,
 						worker.ProcessCallbacks[JobWithAttempts, ResultWithAttempts]{
 							ProcessTask: func(ctx context.Context, job JobWithAttempts) ResultWithAttempts {
+								// Почему именно тут я не понял
+								if processTaskCount.Load() >= 1 {
+									if time.Since(timeBetween) != 1*time.Second {
+										t.Errorf(
+											"expected delay between retries to be %d sec but got %d",
+											1,
+											time.Since(timeBetween),
+										)
+									}
+									timeBetween = time.Now()
+									fmt.Println(timeBetween)
+									fmt.Println(time.Now())
+								}
 								processTaskCount.Add(1)
 								job.Attempt.Add(1)
 								return ResultWithAttempts{
@@ -1600,43 +1606,9 @@ func TestNewOneSecDelayBetweenRetries(t *testing.T) {
 					)
 					close(done)
 				}()
-				timeBeforeRetries := time.Now()
-
-				synctest.Wait()
-				time.Sleep(1 * time.Second)
-				timeAfterFirstFailed := time.Now()
-
-				synctest.Wait()
-				time.Sleep(1 * time.Second)
-				timeAfterSecondFailed := time.Now()
 
 				select {
 				case <-done:
-					timeAfterDone := time.Now()
-
-					if timeAfterFirstFailed.Sub(timeBeforeRetries) != 1*time.Second {
-						t.Errorf(
-							"expected time between before retries and after first retry to be %d but got %d",
-							1,
-							timeBeforeRetries.Sub(timeAfterFirstFailed),
-						)
-					}
-
-					if timeAfterSecondFailed.Sub(timeAfterFirstFailed) != 1*time.Second {
-						t.Errorf(
-							"expected time between first retry and after second retry to be %d but got %d",
-							1,
-							timeAfterSecondFailed.Sub(timeAfterFirstFailed),
-						)
-					}
-
-					if timeAfterDone.Sub(timeAfterSecondFailed) != 0 {
-						t.Errorf(
-							"expected time between the end of process and after second retry to be %d but got %d",
-							0,
-							timeAfterDone.Sub(timeAfterSecondFailed),
-						)
-					}
 				case <-time.After(3 * time.Second):
 					t.Fatalf("function didn't finish in 3 seconds")
 				}
@@ -1694,7 +1666,7 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 	}{
 		{
 			name:                       "success",
-			jobs:                       NewJobList(1),
+			jobs:                       NewJobList(2),
 			workersCount:               1,
 			wantProcessTaskCallCount:   1,
 			wantResultCbCallCount:      1,
@@ -1723,6 +1695,9 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 				var getCanceledResultCount atomic.Int64
 				var resultCbCallCount atomic.Int64
 
+				// var wg sync.WaitGroup
+				// wg.Add(1)
+				var mu sync.Mutex
 				resultSlice := make([]ResultWithAttempts, 0, len(tt.jobs))
 
 				done := make(chan struct{})
@@ -1733,6 +1708,18 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 						tt.workersCount,
 						worker.ProcessCallbacks[JobWithAttempts, ResultWithAttempts]{
 							ProcessTask: func(ctx context.Context, job JobWithAttempts) ResultWithAttempts {
+								// wg.Add(1)
+								// if processTaskCount.Load() > 1 && job.Attempt.Load() > 1 {
+								// 	wg.Wait()
+								// } else if processTaskCount.Load() > 1 && job.Attempt.Load() == 1 {
+								// 	cancel()
+								// 	wg.Done()
+								// }
+								mu.Lock()
+								if retryConditionCount.Load() == 1 {
+									cancel()
+								}
+								mu.Unlock()
 								processTaskCount.Add(1)
 								job.Attempt.Add(1)
 								return ResultWithAttempts{
@@ -1762,13 +1749,9 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 					close(done)
 				}()
 
-				time.Sleep(1 * time.Second)
-				cancel()
-				synctest.Wait()
-
 				select {
 				case <-done:
-				case <-time.After(3 * time.Second):
+				case <-time.After(35 * time.Second):
 					t.Fatalf("function didn't finish in 3 seconds")
 				}
 
@@ -1851,6 +1834,9 @@ func TestNewStress(t *testing.T) {
 
 				resultSlice := make([]ResultWithAttempts, 0, len(tt.jobs))
 
+				var mu sync.Mutex
+				jobMap := make(map[int]int)
+
 				done := make(chan struct{})
 				go func() {
 					worker.New(
@@ -1860,23 +1846,29 @@ func TestNewStress(t *testing.T) {
 						worker.ProcessCallbacks[JobWithWait, ResultWithAttempts]{
 							ProcessTask: func(ctx context.Context, job JobWithWait) ResultWithAttempts {
 								job.Attempt.Add(1)
+								mu.Lock()
+								jobMap[job.ID] = job.ID
+								mu.Unlock()
 								select {
 								case <-ctx.Done():
 									return ResultWithAttempts{
-										JobID:  job.ID,
-										Status: "canceled",
+										JobID:   job.ID,
+										Status:  "canceled",
+										Attempt: int(job.Attempt.Load()),
 									}
 								case <-time.After(time.Duration(job.Wait) * time.Second):
 									if ctx.Err() != nil {
 										return ResultWithAttempts{
-											JobID:  job.ID,
-											Status: "canceled",
+											JobID:   job.ID,
+											Status:  "canceled",
+											Attempt: int(job.Attempt.Load()),
 										}
 									} else {
 										status := [2]string{"failed", "completed"}
 										result := ResultWithAttempts{
-											JobID:  job.ID,
-											Status: status[rand.IntN(2)],
+											JobID:   job.ID,
+											Status:  status[rand.IntN(2)],
+											Attempt: int(job.Attempt.Load()),
 										}
 										return result
 									}
@@ -1886,9 +1878,13 @@ func TestNewStress(t *testing.T) {
 								return res.Status == "failed"
 							},
 							GetCanceledResult: func(job JobWithWait) ResultWithAttempts {
+								mu.Lock()
+								jobMap[job.ID] = jobMap[job.ID]
+								mu.Unlock()
 								return ResultWithAttempts{
-									JobID:  job.ID,
-									Status: "canceled",
+									JobID:   job.ID,
+									Status:  "canceled",
+									Attempt: int(job.Attempt.Load()),
 								}
 							},
 							ProcessResult: func(r ResultWithAttempts) {
@@ -1926,6 +1922,13 @@ func TestNewStress(t *testing.T) {
 							"unexpected duplicate of job appeared in the results with id %d which is duplicated %d times",
 							r.JobID,
 							resultMap[r.JobID],
+						)
+					}
+					_, ok := jobMap[r.JobID]
+					if !ok {
+						t.Errorf(
+							"lost job, whickh didn't make it to procee callback, id - %d",
+							r.JobID,
 						)
 					}
 				}

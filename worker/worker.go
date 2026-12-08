@@ -99,7 +99,7 @@ func New[J any, R any](
 
 			if !opened {
 				slog.Info(
-					"Окончательное закрытие воркера",
+					"Закрытие воркера",
 				)
 				return
 			}
