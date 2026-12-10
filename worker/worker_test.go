@@ -1668,10 +1668,10 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 			name:                       "success",
 			jobs:                       NewJobList(2),
 			workersCount:               1,
-			wantProcessTaskCallCount:   1,
-			wantResultCbCallCount:      1,
-			wantRetryConditionCount:    1,
-			wantGetCanceledResultCount: 1,
+			wantProcessTaskCallCount:   2,
+			wantResultCbCallCount:      2,
+			wantRetryConditionCount:    2,
+			wantGetCanceledResultCount: 2,
 		},
 	}
 
@@ -1695,8 +1695,6 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 				var getCanceledResultCount atomic.Int64
 				var resultCbCallCount atomic.Int64
 
-				// var wg sync.WaitGroup
-				// wg.Add(1)
 				var mu sync.Mutex
 				resultSlice := make([]ResultWithAttempts, 0, len(tt.jobs))
 
@@ -1708,15 +1706,8 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 						tt.workersCount,
 						worker.ProcessCallbacks[JobWithAttempts, ResultWithAttempts]{
 							ProcessTask: func(ctx context.Context, job JobWithAttempts) ResultWithAttempts {
-								// wg.Add(1)
-								// if processTaskCount.Load() > 1 && job.Attempt.Load() > 1 {
-								// 	wg.Wait()
-								// } else if processTaskCount.Load() > 1 && job.Attempt.Load() == 1 {
-								// 	cancel()
-								// 	wg.Done()
-								// }
 								mu.Lock()
-								if retryConditionCount.Load() == 1 {
+								if job.Attempt.Load() == 0 && processTaskCount.Load() == 1 {
 									cancel()
 								}
 								mu.Unlock()
@@ -1751,8 +1742,8 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 
 				select {
 				case <-done:
-				case <-time.After(35 * time.Second):
-					t.Fatalf("function didn't finish in 3 seconds")
+				case <-time.After(5 * time.Second):
+					t.Fatalf("function didn't finish in 5 seconds")
 				}
 
 				checkCbCounts(
