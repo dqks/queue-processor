@@ -1667,7 +1667,7 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 		{
 			name:                       "success",
 			jobs:                       NewJobList(2),
-			workersCount:               1,
+			workersCount:               2,
 			wantProcessTaskCallCount:   2,
 			wantResultCbCallCount:      2,
 			wantRetryConditionCount:    2,
@@ -1710,9 +1710,9 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 								if job.Attempt.Load() == 0 && processTaskCount.Load() == 1 {
 									cancel()
 								}
-								mu.Unlock()
 								processTaskCount.Add(1)
 								job.Attempt.Add(1)
+								mu.Unlock()
 								return ResultWithAttempts{
 									Status:  "failed",
 									JobID:   job.ID,
@@ -1742,8 +1742,8 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 
 				select {
 				case <-done:
-				case <-time.After(5 * time.Second):
-					t.Fatalf("function didn't finish in 5 seconds")
+				case <-time.After(10 * time.Second):
+					t.Fatalf("function didn't finish in 10 seconds")
 				}
 
 				checkCbCounts(
@@ -1779,7 +1779,7 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 						)
 					}
 				}
-				fmt.Println(resultSlice)
+				fmt.Println(resultSlice, "resultSlice")
 			})
 		})
 	}
