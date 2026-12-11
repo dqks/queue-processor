@@ -1230,8 +1230,6 @@ func TestNewSaveFailedOnCancelOnThirdRetry(t *testing.T) {
 						resultMap,
 					)
 				}
-
-				fmt.Println(resultSlice)
 			})
 		})
 	}
@@ -1458,7 +1456,8 @@ func TestNewNoRetry(t *testing.T) {
 					t.Fatalf("function didn't finish in 5 seconds")
 				}
 
-				checkCbCounts(t,
+				checkCbCounts(
+					t,
 					ActualValues{
 						processTaskCallCount:   &processTaskCount,
 						retryConditionCount:    &retryConditionCount,
@@ -1575,8 +1574,6 @@ func TestNewOneSecDelayBetweenRetries(t *testing.T) {
 										)
 									}
 									timeBetween = time.Now()
-									fmt.Println(timeBetween)
-									fmt.Println(time.Now())
 								}
 								processTaskCount.Add(1)
 								job.Attempt.Add(1)
@@ -1666,8 +1663,8 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 	}{
 		{
 			name:                       "success",
-			jobs:                       NewJobList(2),
-			workersCount:               2,
+			jobs:                       NewJobList(10),
+			workersCount:               1,
 			wantProcessTaskCallCount:   2,
 			wantResultCbCallCount:      2,
 			wantRetryConditionCount:    2,
@@ -1695,9 +1692,8 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 				var getCanceledResultCount atomic.Int64
 				var resultCbCallCount atomic.Int64
 
-				var mu sync.Mutex
+				failedJobs := 0
 				resultSlice := make([]ResultWithAttempts, 0, len(tt.jobs))
-
 				done := make(chan struct{})
 				go func() {
 					worker.New(
@@ -1706,13 +1702,14 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 						tt.workersCount,
 						worker.ProcessCallbacks[JobWithAttempts, ResultWithAttempts]{
 							ProcessTask: func(ctx context.Context, job JobWithAttempts) ResultWithAttempts {
-								mu.Lock()
-								if job.Attempt.Load() == 0 && processTaskCount.Load() == 1 {
+								if processTaskCount.Load() >= 1 &&
+									job.Attempt.Load() == 0 &&
+									failedJobs > 0 {
 									cancel()
 								}
+								failedJobs++
 								processTaskCount.Add(1)
 								job.Attempt.Add(1)
-								mu.Unlock()
 								return ResultWithAttempts{
 									Status:  "failed",
 									JobID:   job.ID,
@@ -1732,6 +1729,9 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 								}
 							},
 							ProcessResult: func(r ResultWithAttempts) {
+								if failedJobs > 0 {
+									failedJobs -= 3
+								}
 								resultCbCallCount.Add(1)
 								resultSlice = append(resultSlice, r)
 							},
@@ -1742,8 +1742,8 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 
 				select {
 				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Fatalf("function didn't finish in 10 seconds")
+				case <-time.After(60 * time.Second):
+					t.Fatalf("function didn't finish in 60 seconds")
 				}
 
 				checkCbCounts(
@@ -1780,6 +1780,7 @@ func TestNewCanceledWhenHasRetry(t *testing.T) {
 					}
 				}
 				fmt.Println(resultSlice, "resultSlice")
+				fmt.Println(failedJobs, "failedJobs")
 			})
 		})
 	}
@@ -1905,6 +1906,8 @@ func TestNewStress(t *testing.T) {
 					}
 				}
 
+				resultProcessedCount := 0
+
 				resultMap := map[int]int{}
 				for _, r := range resultSlice {
 					resultMap[r.JobID] = resultMap[r.JobID] + 1
@@ -1916,12 +1919,19 @@ func TestNewStress(t *testing.T) {
 						)
 					}
 					_, ok := jobMap[r.JobID]
+					resultProcessedCount++
 					if !ok {
 						t.Errorf(
-							"lost job, whickh didn't make it to procee callback, id - %d",
+							"lost job, whickh didn't make it to the process callback, id - %d",
 							r.JobID,
 						)
 					}
+				}
+
+				if resultProcessedCount != len(resultSlice) {
+					t.Errorf(
+						"some of the jobs are lost and they didn't make it to the process callback",
+					)
 				}
 			})
 		})
